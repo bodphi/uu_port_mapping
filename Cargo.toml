@@ -1,0 +1,36 @@
+[package]
+name = "uu_port_mapping"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone UU Remote port mapping client and host (extracted from uu-remote-linux)"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/bodphi/uu_port_mapping"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.23", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+flate2 = "1.0"
+bytes = "1"
+async-trait = "0.1"
+rand = "0.8"
+webrtc = "0.10"
+log = "0.4"
+qrcode = { version = "0.14", default-features = false }
+env_logger = "0.11"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[patch.crates-io]
+webrtc-srtp = { path = "vendor/webrtc-srtp" }
+webrtc-dtls = { path = "vendor/webrtc-dtls" }
+webrtc = { path = "vendor/webrtc" }
+webrtc-ice = { path = "vendor/webrtc-ice" }

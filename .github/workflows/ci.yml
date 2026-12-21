@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            os: linux
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            os: linux
+          - name: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            os: windows
+
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary (Linux)
+        if: matrix.os == 'linux'
+        run: cargo build --release --locked
+
+      - name: Build release binary (Windows)
+        if: matrix.os == 'windows'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked
+
+      - name: Package (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="uu_port_mapping-${{ matrix.target }}"
+          mkdir -p "$pkg"
+          cp target/release/uu_port_mapping README.md LICENSE "$pkg/"
+          chmod +x "$pkg/uu_port_mapping"
+          "$pkg/uu_port_mapping" --help | head -n 5
+          tar czf "$pkg.tar.gz" "$pkg"
+          sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256"
+
+      - name: Package (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = "uu_port_mapping-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "target/release/uu_port_mapping.exe", "README.md", "LICENSE" -Destination $pkg
+          & ".\$pkg\uu_port_mapping.exe" --help | Select-Object -First 5
+          Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
+          $hash = (Get-FileHash "$pkg.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $pkg.zip" | Out-File -Encoding ascii "$pkg.zip.sha256"
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uu_port_mapping-${{ matrix.name }}
+          path: |
+            uu_port_mapping-*.tar.gz
+            uu_port_mapping-*.tar.gz.sha256
+            uu_port_mapping-*.zip
+            uu_port_mapping-*.zip.sha256
