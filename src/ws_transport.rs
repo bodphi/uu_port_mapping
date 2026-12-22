@@ -111,13 +111,14 @@ async fn connect_with_client(client: &reqwest::Client, request: Request) -> Resu
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() {
-                "WS connect failed: timeout"
+            let kind = if e.is_timeout() {
+                "timeout"
             } else if e.is_connect() {
-                "WS connect failed: connection"
+                "connection"
             } else {
-                "WS connect failed: request"
-            }
+                "request"
+            };
+            format!("WS connect failed: {kind}: {}", crate::auth::transport_error(&e))
         })?;
     if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
         return Err(format!("WS upgrade refused: http_status={}", response.status().as_u16()));
@@ -152,4 +153,33 @@ fn verify_upgrade(version: reqwest::Version, headers: &HeaderMap, accept: &str) 
         return Err("Invalid signaling WebSocket upgrade response");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    #[tokio::test]
+    async fn connect_error_includes_redacted_transport_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let req = format!("ws://127.0.0.1:{port}/socket.io/?transport=websocket&EIO=4&secret=abc")
+            .into_client_request()
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap();
+        let err = connect_with_client(&client, req).await.unwrap_err();
+        assert!(
+            err.starts_with("WS connect failed: connection: "),
+            "unexpected error: {err}"
+        );
+        assert!(!err.contains("secret=abc"), "query leaked in error: {err}");
+    }
 }

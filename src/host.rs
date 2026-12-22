@@ -1,7 +1,7 @@
 //! Host (controlled / "B" side) room loop for `uu_port_mapping serve`.
 //! Registers this machine online in the UU cloud and serves incoming port-mapping connections.
 
-use crate::auth::{Credentials, RoomError, UUAuthClient};
+use crate::auth::{Credentials, RoomData, RoomError, UUAuthClient};
 use crate::host_ice::SessionIce;
 use crate::host_peer::HostPeer;
 use crate::host_signaling::{HostSignalingClient, HostSignalingEvent, SoacMessage};
@@ -21,6 +21,61 @@ fn released_peer_ids<T>(sessions: &HashMap<String, T>, ice: Option<&serde_json::
         .filter(|id| ice.as_deref().map_or(true, |ice| id.as_str() == ice))
         .cloned()
         .collect()
+}
+
+fn signaling_candidates(room: &RoomData) -> Vec<String> {
+    let mut urls = Vec::new();
+    for raw in std::iter::once(room.signaling_server.as_str())
+        .chain(room.signaling_list.iter().flatten().map(String::as_str))
+    {
+        let trimmed = raw.trim();
+        let key = trimmed.trim_end_matches('/');
+        if !key.is_empty() && !urls.iter().any(|existing: &String| existing.trim_end_matches('/') == key) {
+            urls.push(trimmed.to_owned());
+        }
+    }
+    urls
+}
+
+fn endpoint_label(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(url) => match (url.host_str(), url.port()) {
+            (Some(host), Some(port)) => format!("{}://{}:{}", url.scheme(), host, port),
+            (Some(host), None) => format!("{}://{}", url.scheme(), host),
+            _ => "<invalid-url>".into(),
+        },
+        Err(_) => "<invalid-url>".into(),
+    }
+}
+
+async fn connect_signaling(
+    room_data: &RoomData,
+    event_sender: mpsc::Sender<HostSignalingEvent>,
+) -> Result<HostSignalingClient, String> {
+    let candidates = signaling_candidates(room_data);
+    if candidates.is_empty() {
+        return Err("no signaling server URL returned by cloud".into());
+    }
+    let total = candidates.len();
+    let mut errors = Vec::with_capacity(total);
+    for (idx, url) in candidates.iter().enumerate() {
+        let label = endpoint_label(url);
+        log::info!("Connecting host signaling ({}/{}): {}", idx + 1, total, label);
+        match HostSignalingClient::connect(url, &room_data.token, event_sender.clone()).await {
+            Ok(cli) => return Ok(cli),
+            Err(e) => {
+                log::warn!(
+                    "Host signaling candidate failed ({}/{}): {}: {}",
+                    idx + 1,
+                    total,
+                    label,
+                    e
+                );
+                errors.push(format!("{label}: {e}"));
+            }
+        }
+    }
+    Err(errors.join("; "))
 }
 
 pub async fn serve(creds: Credentials, loopback_only: bool) -> Result<(), String> {
@@ -70,7 +125,7 @@ pub async fn serve(creds: Credentials, loopback_only: bool) -> Result<(), String
         let (tx_event, mut rx_event) = mpsc::channel::<HostSignalingEvent>(64);
         let tx_timer = tx_event.clone();
         let connected = tokio::select! {
-            res = HostSignalingClient::connect(&room_data.signaling_server, &room_data.token, tx_event) => res,
+            res = connect_signaling(&room_data, tx_event) => res,
             _ = shutdown_rx.changed() => break Ok(()),
         };
         let signaling = match connected {
@@ -311,5 +366,42 @@ mod tests {
         let mut all = released_peer_ids(&peers, None);
         all.sort();
         assert_eq!(all, ["p1", "p2"]);
+    }
+
+    #[test]
+    fn signaling_candidates_preserve_primary_and_deduplicate() {
+        let room = RoomData {
+            signaling_server: " wss://primary.example.com/ ".into(),
+            token: "tok".into(),
+            signaling_list: Some(vec![
+                "wss://primary.example.com".into(),
+                " ".into(),
+                "wss://backup1.example.com:8443".into(),
+                "wss://backup1.example.com:8443/".into(),
+                "wss://backup2.example.com".into(),
+            ]),
+            ws_connect_timeout_ms: None,
+        };
+        assert_eq!(
+            signaling_candidates(&room),
+            vec![
+                "wss://primary.example.com/",
+                "wss://backup1.example.com:8443",
+                "wss://backup2.example.com",
+            ]
+        );
+    }
+
+    #[test]
+    fn endpoint_label_strips_credentials_path_and_query() {
+        assert_eq!(
+            endpoint_label("wss://user:pass@sig.example.com:8443/socket.io/?token=secret#x"),
+            "wss://sig.example.com:8443"
+        );
+        assert_eq!(
+            endpoint_label("wss://[::1]:9000/path"),
+            "wss://[::1]:9000"
+        );
+        assert_eq!(endpoint_label("not a url"), "<invalid-url>");
     }
 }

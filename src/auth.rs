@@ -35,7 +35,6 @@ impl std::fmt::Display for RoomError {
 pub struct RoomData {
     pub signaling_server: String,
     pub token: String,
-    #[allow(dead_code)]
     pub signaling_list: Option<Vec<String>>,
     #[allow(dead_code)]
     pub ws_connect_timeout_ms: Option<u64>,
