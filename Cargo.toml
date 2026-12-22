@@ -1,6 +1,6 @@
 [package]
 name = "uu_port_mapping"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Standalone UU Remote port mapping client and host (extracted from uu-remote-linux)"
 license = "GPL-3.0-or-later"
