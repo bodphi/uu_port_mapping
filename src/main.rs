@@ -219,39 +219,82 @@ async fn run_from_rules(rules: Vec<ResolvedRule>) -> Result<(), String> {
         tasks.spawn(async move { run_device_session(creds, &device_id, &dev_rules, rx).await });
     }
 
-    let result = wait_for_shutdown(&mut tasks).await;
+    let result = supervise_sessions(&mut tasks, wait_for_signal()).await;
 
     let _ = shutdown_tx.send(true);
     while tasks.join_next().await.is_some() {}
     result
 }
 
-#[cfg(unix)]
-async fn wait_for_shutdown(tasks: &mut tokio::task::JoinSet<Result<(), String>>) -> Result<(), String> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|_| "Cannot watch termination")?;
-
-    tokio::select! {
-        res = tasks.join_next() => match res {
-            Some(Ok(r)) => r,
-            Some(Err(_)) => Err("Device session task panicked".into()),
-            None => Ok(()),
-        },
-        _ = terminate.recv() => Ok(()),
-        _ = tokio::signal::ctrl_c() => Ok(()),
+async fn wait_for_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|_| "Cannot watch termination")?;
+        tokio::select! {
+            _ = terminate.recv() => Ok(()),
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        Ok(())
     }
 }
 
-#[cfg(not(unix))]
-async fn wait_for_shutdown(tasks: &mut tokio::task::JoinSet<Result<(), String>>) -> Result<(), String> {
-    tokio::select! {
-        res = tasks.join_next() => match res {
-            Some(Ok(r)) => r,
-            Some(Err(_)) => Err("Device session task panicked".into()),
-            None => Ok(()),
-        },
-        _ = tokio::signal::ctrl_c() => Ok(()),
+async fn supervise_sessions<F>(
+    tasks: &mut tokio::task::JoinSet<Result<(), String>>,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    tokio::pin!(shutdown);
+    let mut last_error = None;
+
+    while !tasks.is_empty() {
+        tokio::select! {
+            res = tasks.join_next() => {
+                let err = match res {
+                    Some(Ok(Ok(()))) | None => continue,
+                    Some(Ok(Err(err))) => err,
+                    Some(Err(_)) => "Device session task panicked".to_owned(),
+                };
+                if !tasks.is_empty() {
+                    eprintln!("Warning: {err}; skipping");
+                }
+                last_error = Some(err);
+            }
+            res = &mut shutdown => return res,
+        }
     }
+
+    match last_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+async fn add_rules<'a>(pm: &PortMap, rules: &'a [ResolvedRule]) -> (Vec<u64>, Vec<&'a ResolvedRule>) {
+    let mut rule_ids = Vec::with_capacity(rules.len());
+    let mut active_rules = Vec::with_capacity(rules.len());
+    for rule in rules {
+        match pm
+            .add_rule(&rule.alias, rule.local_port, &rule.target_host, rule.target_port)
+            .await
+        {
+            Ok(id) => {
+                rule_ids.push(id);
+                active_rules.push(rule);
+            }
+            Err(e) => {
+                eprintln!("Warning: [{}] {e}; skipping", rule.alias);
+            }
+        }
+    }
+    (rule_ids, active_rules)
 }
 
 async fn run_device_session(
@@ -277,16 +320,12 @@ async fn run_device_session(
             .await
             .map_err(|e| format!("[{device_id}] {e}"))?;
         let pm = PortMap::new(io, rx);
-        let mut rule_ids = Vec::with_capacity(rules.len());
-        for rule in rules {
-            let id = pm
-                .add_rule(&rule.alias, rule.local_port, &rule.target_host, rule.target_port)
-                .await
-                .map_err(|e| format!("[{}] {e}", rule.alias))?;
-            rule_ids.push(id);
+        let (rule_ids, active_rules) = add_rules(&pm, rules).await;
+        if rule_ids.is_empty() {
+            return Err(format!("[{device_id}] No forwarding rules could be started"));
         }
         for st in pm.status() {
-            if let Some(rule) = rules.iter().find(|r| r.alias == st.name) {
+            if let Some(rule) = active_rules.iter().find(|r| r.alias == st.name) {
                 eprintln!(
                     "[{}] 127.0.0.1:{} -> {}:{} (device={})",
                     st.name, st.local_port, rule.target_host, rule.target_port, rule.device_id
@@ -332,5 +371,85 @@ mod tests {
             PathBuf::from("/tmp/pm.json")
         );
         assert!(parse_config_arg(&["-c".into(), "".into()], def).is_err());
+    }
+
+    #[tokio::test]
+    async fn add_rules_skips_occupied_local_port() {
+        struct NoopSend;
+        #[async_trait::async_trait]
+        impl portmap::Send for NoopSend {
+            async fn send(&self, _channel: usize, _data: Vec<u8>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let occupied = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let (_tx, rx) = tokio::sync::mpsc::channel(4);
+        let pm = PortMap::new(portmap::Transport(std::sync::Arc::new(NoopSend)), rx);
+        let rules = vec![
+            ResolvedRule {
+                alias: "blocked".into(),
+                device_id: "dev1".into(),
+                local_port: occupied_port,
+                target_host: "127.0.0.1".into(),
+                target_port: 22,
+            },
+            ResolvedRule {
+                alias: "ok".into(),
+                device_id: "dev1".into(),
+                local_port: 0,
+                target_host: "127.0.0.1".into(),
+                target_port: 80,
+            },
+        ];
+
+        let (ids, active) = add_rules(&pm, &rules).await;
+        assert_eq!(ids.len(), 1);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].alias, "ok");
+
+        for id in ids {
+            pm.remove_rule(id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn supervise_sessions_keeps_running_after_one_device_fails() {
+        let mut tasks = tokio::task::JoinSet::new();
+        let (bad_tx, bad_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tasks.spawn(async move {
+            let _ = bad_tx.send(());
+            Err("[dev-bad] offline".into())
+        });
+        tasks.spawn(async move {
+            let _ = stop_rx.await;
+            Ok(())
+        });
+
+        let result = supervise_sessions(&mut tasks, async move {
+            bad_rx.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = stop_tx.send(());
+            Ok(())
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(tasks.len(), 1);
+        while tasks.join_next().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn supervise_sessions_returns_error_when_all_devices_fail() {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async { Err("[dev-1] offline".into()) });
+        tasks.spawn(async { Err("[dev-2] refused".into()) });
+
+        let result = supervise_sessions(&mut tasks, std::future::pending()).await;
+        assert!(result.is_err());
     }
 }
